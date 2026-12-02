@@ -350,11 +350,13 @@ class FingerprintMatcher:
         # 残るよう、サンプル数は多めに取り numpy でまとめて計算する。整列済みのペアを
         # k 区間に分け、各区間から 1 つを固定 seed で選ぶ（時間方向の偏りを抑えつつ、
         # 等間隔抽出で同じ query_time の組の片側だけを拾い続けるのを避ける）。
-        arr = np.asarray(pairs, dtype=np.float64)
+        # 呼び出し側の並びに結果が左右されないよう、先に整列する。
+        arr = np.asarray(sorted(pairs), dtype=np.float64)
         k = self.line_fit_sample_size
         if n > k:
+            bounds = (np.arange(k + 1) * n) // k  # n > k なので各区間は 1 つ以上で重ならない
             jitter = np.random.default_rng(0).random(k)
-            arr = arr[np.minimum(((np.arange(k) + jitter) * (n / k)).astype(np.int64), n - 1)]
+            arr = arr[bounds[:-1] + (jitter * np.diff(bounds)).astype(np.int64)]
 
         lo, hi = self.slope_range
         log_lo = math.log2(lo)
