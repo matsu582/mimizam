@@ -44,6 +44,7 @@ class Mimizam:
             matcher_config: FingerprintMatcherの設定パラメータ
                 - min_confidence: 最小信頼度スコア (float, default: 0.1)
                 - max_results: 最大結果数 (int, default: 5)
+                - candidate_songs: DB検索で一致行の多い上位何曲を当てはめるか (int, default: 50。None で全曲)
         """
         self.logger = logging.getLogger(__name__)
         
@@ -64,6 +65,7 @@ class Mimizam:
         default_matcher_config = {
             'min_confidence': 0.1,
             'max_results': 5,
+            'candidate_songs': 50,
         }
         
         if matcher_config:
@@ -77,6 +79,7 @@ class Mimizam:
         # Matcherの設定を適用
         self.matcher.min_confidence = default_matcher_config['min_confidence']
         self.matcher.max_results = default_matcher_config['max_results']
+        self.matcher.candidate_songs = default_matcher_config['candidate_songs']
 
         self.logger.info("Mimizam system initialized")
         self.logger.info(f"Database backend: {self.database.config.backend}")

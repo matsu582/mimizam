@@ -4,6 +4,7 @@ from typing import List, Optional, Dict, Any, Tuple
 from ..database_base import (
     DatabaseBackend, DatabaseConfig, Song, Video, Fingerprint,
     group_query_times as _group_query_times,
+    select_top_songs as _select_top_songs,
 )
 from ..exceptions import ConnectionError, QueryError, DatabaseError
 import json
@@ -170,41 +171,70 @@ class SQLiteBackend(DatabaseBackend):
                 context={'song_id': song_id, 'count': len(fingerprints)},
             ) from e
     
-    def search_fingerprints(self, query_fingerprints: List[Fingerprint]) -> Dict[str, List[Tuple[float, float]]]:
-        """SQLiteでフィンガープリントを検索"""
-        matches = {}
-        
+    def search_fingerprints(
+        self, query_fingerprints: List[Fingerprint],
+        top_songs: Optional[int] = None,
+    ) -> Dict[str, List[Tuple[float, float]]]:
+        """SQLiteでフィンガープリントを検索（top_songs 指定時は上位曲の行だけ返す）"""
+        matches: Dict[str, List[Tuple[float, float]]] = {}
+
         if not query_fingerprints:
             return matches
-        
+
         try:
             cursor = self.connection.cursor()
-            
-            # バッチクエリ方式：IN句を使用して1回のクエリで全てのマッチを取得
+
             # 同一ハッシュが複数のquery_timeに現れる多重度を保持するため、
             # hash -> query_time群 として集約する（dict化で最後の1件に潰さない）
             hash_to_query_times = _group_query_times(query_fingerprints)
             hash_values = list(hash_to_query_times.keys())
-            
+
             # SQLiteの変数制限（999個）を考慮してバッチ分割
-            batch_size = 999
+            max_vars = 999
+            songs: List[str] = []
+            if top_songs is not None:
+                counts: Dict[str, int] = {}
+                for i in range(0, len(hash_values), max_vars):
+                    batch_hashes = hash_values[i:i + max_vars]
+                    placeholders = ','.join('?' * len(batch_hashes))
+                    cursor.execute(f"""
+                        SELECT song_id, COUNT(*)
+                        FROM fingerprints
+                        WHERE hash_value IN ({placeholders})
+                        GROUP BY song_id
+                    """, batch_hashes)
+                    for song_id, count in cursor.fetchall():
+                        counts[song_id] = counts.get(song_id, 0) + count
+                songs = _select_top_songs(counts, top_songs)
+                if not songs:
+                    return matches
+
+            # 曲の絞り込みは変数枠の半分までSQLで行い、超える分はPython側で弾く
+            sql_songs = songs if 0 < len(songs) <= max_vars // 2 else []
+            keep = set(songs) if songs and not sql_songs else None
+            batch_size = max_vars - len(sql_songs)
+            song_clause = (
+                f" AND song_id IN ({','.join('?' * len(sql_songs))})" if sql_songs else ""
+            )
             for i in range(0, len(hash_values), batch_size):
                 batch_hashes = hash_values[i:i + batch_size]
                 placeholders = ','.join('?' * len(batch_hashes))
-                
+
                 cursor.execute(f"""
                     SELECT song_id, time_offset, hash_value
                     FROM fingerprints
-                    WHERE hash_value IN ({placeholders})
-                """, batch_hashes)
-                
+                    WHERE hash_value IN ({placeholders}){song_clause}
+                """, batch_hashes + sql_songs)
+
                 # 結果を処理：DB返り行ごとに、そのハッシュを持つ全query_timeへ展開
                 for song_id, db_time_offset, hash_value in cursor.fetchall():
+                    if keep is not None and song_id not in keep:
+                        continue
                     db_time = float(db_time_offset)
                     bucket = matches.setdefault(song_id, [])
                     for query_time in hash_to_query_times[hash_value]:
                         bucket.append((float(query_time), db_time))
-                    
+
         except Exception as e:
             self.logger.error(f"SQLite fingerprint search error: {e}")
             raise DatabaseError(
@@ -212,7 +242,7 @@ class SQLiteBackend(DatabaseBackend):
             ) from e
 
         return matches
-    
+
     def get_song(self, song_id: str) -> Optional[Song]:
         """SQLiteから楽曲情報を取得"""
         try:

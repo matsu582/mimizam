@@ -90,17 +90,21 @@ class FingerprintDatabase:
             self.logger.info(f"Added {len(fingerprints)} fingerprints to song {song_id}")
         return success
     
-    def search_fingerprints(self, query_fingerprints: List[Fingerprint]) -> Dict[str, List[Tuple[float, float]]]:
+    def search_fingerprints(
+        self, query_fingerprints: List[Fingerprint],
+        top_songs: Optional[int] = None,
+    ) -> Dict[str, List[Tuple[float, float]]]:
         """
         データベース内の一致するフィンガープリントを検索
-        
+
         Args:
             query_fingerprints: クエリフィンガープリントのリスト
-            
+            top_songs: 指定時は一致行の数が多い上位 top_songs 曲の行だけを返す
+
         Returns:
             song_idと(query_time_offset, db_time_offset)タプルのリストのマッピング辞書
         """
-        return self.backend.search_fingerprints(query_fingerprints)
+        return self.backend.search_fingerprints(query_fingerprints, top_songs=top_songs)
     
     def get_song(self, song_id: str) -> Optional[Song]:
         """
@@ -185,6 +189,10 @@ class FingerprintMatcher:
         self.logger = logging.getLogger(__name__)
         self.min_confidence = 0.1
         self.max_results = 10
+        # DB検索で一致行の数が多い上位何曲だけを当てはめるか（None で全曲）。
+        # 一致行は曲数に比例して増えるため、全曲を返して当てはめると大規模DBで
+        # 遅くなり、組の少ない別曲が純度項で高信頼になる誤りも増える。
+        self.candidate_songs: Optional[int] = 50
 
         # 整列許容度（秒）。傾きで速度変化を吸収した後のオフセット残差の許容幅。
         # 大きすぎると無関係曲の偶発整列が増えるため、ピーク時間分解能(約23ms)に
@@ -281,12 +289,17 @@ class FingerprintMatcher:
         オフセットが一定になるため、既存の整列ベース信頼度をそのまま再利用できる）。
         """
         # 単一検索: 尺度不変ハッシュなので候補集合はこれで完結する
-        all_matches = self.database.search_fingerprints(query_fingerprints)
+        all_matches = self.database.search_fingerprints(
+            query_fingerprints, top_songs=self.candidate_songs
+        )
 
         best_results: Dict[str, Dict[str, Any]] = {}
         for song_id, pairs in all_matches.items():
             if len(pairs) < min_matches:
                 continue
+            # 傾き推定は等間隔サンプリングでペアの並びに依存する。DBが返す行の
+            # 順序は backend や実行ごとに異なるため、並びをそろえて結果を一意にする。
+            pairs = sorted(pairs)
 
             # (query_time, db_time) の支配的な直線 db≈slope·query+offset を
             # ハフ投票（傾きの最頻値→オフセットの最頻値）で頑健に推定する。
@@ -333,12 +346,17 @@ class FingerprintMatcher:
         if n < 2:
             return [1.0]
 
-        # O(K^2) に制限するための等間隔サンプリング（決定的）。真の直線上のペアが
-        # 少数派でも上位ビンに残るよう、サンプル数は多めに取り numpy でまとめて計算する。
-        arr = np.asarray(pairs, dtype=np.float64)
+        # O(K^2) に制限するためのサンプリング。真の直線上のペアが少数派でも上位ビンに
+        # 残るよう、サンプル数は多めに取り numpy でまとめて計算する。整列済みのペアを
+        # k 区間に分け、各区間から 1 つを固定 seed で選ぶ（時間方向の偏りを抑えつつ、
+        # 等間隔抽出で同じ query_time の組の片側だけを拾い続けるのを避ける）。
+        # 呼び出し側の並びに結果が左右されないよう、先に整列する。
+        arr = np.asarray(sorted(pairs), dtype=np.float64)
         k = self.line_fit_sample_size
         if n > k:
-            arr = arr[(np.arange(k) * (n / k)).astype(np.int64)]
+            bounds = (np.arange(k + 1) * n) // k  # n > k なので各区間は 1 つ以上で重ならない
+            jitter = np.random.default_rng(0).random(k)
+            arr = arr[bounds[:-1] + (jitter * np.diff(bounds)).astype(np.int64)]
 
         lo, hi = self.slope_range
         log_lo = math.log2(lo)

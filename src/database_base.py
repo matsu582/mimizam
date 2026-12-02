@@ -41,6 +41,12 @@ def group_query_times(
     return grouped
 
 
+def select_top_songs(counts: Dict[str, int], top_songs: int) -> List[str]:
+    """曲ごとの一致行数から上位 top_songs 曲を選ぶ（同数は song_id 順）"""
+    ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    return [song_id for song_id, _ in ranked[:top_songs]]
+
+
 @dataclass
 class Song:
     """データベース内の楽曲を表現"""
@@ -181,8 +187,18 @@ class DatabaseBackend(ABC):
         pass
     
     @abstractmethod
-    def search_fingerprints(self, query_fingerprints: List[Fingerprint]) -> Dict[str, List[Tuple[float, float]]]:
-        """フィンガープリントを検索。致命的エラー時は例外を投げる可能性がある。"""
+    def search_fingerprints(
+        self, query_fingerprints: List[Fingerprint],
+        top_songs: Optional[int] = None,
+    ) -> Dict[str, List[Tuple[float, float]]]:
+        """フィンガープリントを検索。致命的エラー時は例外を投げる可能性がある。
+
+        Args:
+            query_fingerprints: クエリ指紋
+            top_songs: 指定時は、一致したDB行の数が多い上位 top_songs 曲を
+                DB側で選び、その曲の行だけを返す（同数は song_id 順）。
+                None なら一致した全行を返す。
+        """
         pass
     
     @abstractmethod
