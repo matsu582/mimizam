@@ -131,11 +131,12 @@ class TestMatchIndependentOfRowOrder(unittest.TestCase):
         """DB が返す行の順序（backend・実行ごとに違う）で照合結果が変わらない"""
         import random
         rng = random.Random(0)
-        true_pairs = [(0.05 * i, 10.0 + 0.05 * i * 1.07) for i in range(400)]
-        noise = [(rng.uniform(0, 20), rng.uniform(0, 200)) for _ in range(2000)]
+        true_pairs = [(0.05 * i, 10.0 + 0.05 * i * 1.07) for i in range(80)]
+        # この規模では並びを変えると _fit_scale_offset の結果が変わる（並びをそろえない場合）
+        noise = [(rng.uniform(0, 20), rng.uniform(0, 200)) for _ in range(3000)]
         base = true_pairs + noise
         results = []
-        for seed in range(5):
+        for seed in range(8):
             pairs = base[:]
             random.Random(seed).shuffle(pairs)
             db = Mock()
