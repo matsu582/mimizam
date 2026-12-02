@@ -147,6 +147,21 @@ class TestMatchIndependentOfRowOrder(unittest.TestCase):
         self.assertTrue(all(r == results[0] for r in results))
 
 
+class TestSlopeSamplingWithDuplicateQueryTimes(unittest.TestCase):
+    def test_true_line_found_when_each_query_time_has_noise_pair(self):
+        """各 query_time に真の組と偶然の組が 1 つずつあっても、整列後のサンプリングで真の組を落とさない"""
+        import random
+        rng = random.Random(1)
+        pairs = []
+        for i in range(300):
+            q = 0.1 * i
+            pairs.append((q, 50 + q * 1.05))
+            pairs.append((q, rng.uniform(0, 40)))
+        slope, _, inliers = FingerprintMatcher(Mock())._fit_scale_offset(sorted(pairs))
+        self.assertAlmostEqual(slope, 1.05, places=2)
+        self.assertGreaterEqual(len(inliers), 290)
+
+
 class TestMatcherPassesCandidateSongs(unittest.TestCase):
     def test_find_matches_uses_candidate_songs(self):
         db = Mock()

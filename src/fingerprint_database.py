@@ -346,12 +346,14 @@ class FingerprintMatcher:
         if n < 2:
             return [1.0]
 
-        # O(K^2) に制限するための等間隔サンプリング（決定的）。真の直線上のペアが
-        # 少数派でも上位ビンに残るよう、サンプル数は多めに取り numpy でまとめて計算する。
+        # O(K^2) に制限するためのサンプリング。真の直線上のペアが少数派でも上位ビンに
+        # 残るよう、サンプル数は多めに取り numpy でまとめて計算する。整列済みのペアを
+        # 等間隔に抜くと、同じ query_time の組（真の組と偶然の組）の片側だけを拾い続ける
+        # ことがあるため、固定 seed の無作為抽出にする（並びが同じなら結果も同じ）。
         arr = np.asarray(pairs, dtype=np.float64)
         k = self.line_fit_sample_size
         if n > k:
-            arr = arr[(np.arange(k) * (n / k)).astype(np.int64)]
+            arr = arr[np.sort(np.random.default_rng(0).choice(n, k, replace=False))]
 
         lo, hi = self.slope_range
         log_lo = math.log2(lo)
