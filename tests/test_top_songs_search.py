@@ -4,7 +4,7 @@
 多重度（同一ハッシュが複数の query_time に出る）を保つこと。top_songs=None は
 従来どおり全曲の行を返すこと。SQLite は常に、他 backend は環境変数で接続先を
 与えたときだけ実行する（MIMIZAM_TEST_PG_HOST / MIMIZAM_TEST_MYSQL_PORT /
-MIMIZAM_TEST_MARIADB_PORT / MIMIZAM_TEST_ES_PORT）。
+MIMIZAM_TEST_MARIADB_PORT / MIMIZAM_TEST_ES_PORT。DB 名は MIMIZAM_TEST_*_DB で変えられる）。
 """
 
 import os
@@ -114,9 +114,9 @@ TestPostgreSQLTopSongs = _env_case("TestPostgreSQLTopSongs", "MIMIZAM_TEST_PG_HO
     backend="postgres", host=v, database=os.environ.get("MIMIZAM_TEST_PG_DB", "mimizam_test"),
     username=os.environ.get("MIMIZAM_TEST_PG_USER", os.environ.get("USER")), password=os.environ.get("MIMIZAM_TEST_PG_PASSWORD")))
 TestMySQLTopSongs = _env_case("TestMySQLTopSongs", "MIMIZAM_TEST_MYSQL_PORT", lambda v: DatabaseConfig(
-    backend="mysql", host="127.0.0.1", port=int(v), database="mimizam", username="root", password=os.environ.get("MIMIZAM_TEST_MYSQL_PASSWORD")))
+    backend="mysql", host="127.0.0.1", port=int(v), database=os.environ.get("MIMIZAM_TEST_MYSQL_DB", "mimizam"), username="root", password=os.environ.get("MIMIZAM_TEST_MYSQL_PASSWORD")))
 TestMariaDBTopSongs = _env_case("TestMariaDBTopSongs", "MIMIZAM_TEST_MARIADB_PORT", lambda v: DatabaseConfig(
-    backend="mariadb", host="127.0.0.1", port=int(v), database="mimizam", username="root", password=os.environ.get("MIMIZAM_TEST_MARIADB_PASSWORD")))
+    backend="mariadb", host="127.0.0.1", port=int(v), database=os.environ.get("MIMIZAM_TEST_MARIADB_DB", "mimizam"), username="root", password=os.environ.get("MIMIZAM_TEST_MARIADB_PASSWORD")))
 TestElasticsearchTopSongs = _env_case("TestElasticsearchTopSongs", "MIMIZAM_TEST_ES_PORT", lambda v: DatabaseConfig(
     backend="elasticsearch", host="localhost", port=int(v), index_name=f"topsongs_{uuid.uuid4().hex[:8]}"))
 
