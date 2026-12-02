@@ -126,6 +126,26 @@ class TestSelectTopSongs(unittest.TestCase):
         self.assertEqual(select_top_songs({"b": 2, "a": 2, "c": 3, "d": 1}, 3), ["c", "a", "b"])
 
 
+class TestMatchIndependentOfRowOrder(unittest.TestCase):
+    def test_same_result_for_shuffled_pairs(self):
+        """DB が返す行の順序（backend・実行ごとに違う）で照合結果が変わらない"""
+        import random
+        rng = random.Random(0)
+        true_pairs = [(0.05 * i, 10.0 + 0.05 * i * 1.07) for i in range(400)]
+        noise = [(rng.uniform(0, 20), rng.uniform(0, 200)) for _ in range(2000)]
+        base = true_pairs + noise
+        results = []
+        for seed in range(5):
+            pairs = base[:]
+            random.Random(seed).shuffle(pairs)
+            db = Mock()
+            db.search_fingerprints.return_value = {"s1": pairs}
+            db.get_songs.return_value = {}
+            m = FingerprintMatcher(db)._find_matches(QUERY, 3, 5)
+            results.append([(r["song_id"], r["confidence"], r["match_count"]) for r in m])
+        self.assertTrue(all(r == results[0] for r in results))
+
+
 class TestMatcherPassesCandidateSongs(unittest.TestCase):
     def test_find_matches_uses_candidate_songs(self):
         db = Mock()

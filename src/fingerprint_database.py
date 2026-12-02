@@ -297,6 +297,9 @@ class FingerprintMatcher:
         for song_id, pairs in all_matches.items():
             if len(pairs) < min_matches:
                 continue
+            # 傾き推定は等間隔サンプリングでペアの並びに依存する。DBが返す行の
+            # 順序は backend や実行ごとに異なるため、並びをそろえて結果を一意にする。
+            pairs = sorted(pairs)
 
             # (query_time, db_time) の支配的な直線 db≈slope·query+offset を
             # ハフ投票（傾きの最頻値→オフセットの最頻値）で頑健に推定する。

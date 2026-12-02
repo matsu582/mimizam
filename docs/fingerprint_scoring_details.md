@@ -20,6 +20,7 @@ mimizamの音声指紋マッチングは、尺度不変ハッシュを前提と�
 ```python
 min_confidence = 0.1     # 最小信頼度閾値
 max_results = 10         # 最大結果数
+candidate_songs = 50     # DB検索で一致行の多い上位何曲を当てはめるか（None で全曲）
 time_tolerance = 0.05    # 整列許容度（秒）。傾きで速度変化を吸収した後の
                          # オフセット残差の許容幅
 ```
@@ -32,13 +33,20 @@ time_tolerance = 0.05    # 整列許容度（秒）。傾きで速度変化を�
 
 ```
 クエリ指紋群
-  ↓ database.search_fingerprints(query)  … DB検索は1回のみ
+  ↓ database.search_fingerprints(query, top_songs=candidate_songs)  … DB検索は1回のみ
 楽曲ごとの (query_time, db_time) 衝突ペア
   ↓ 支配直線 db ≈ slope·query + offset をハフ投票で頑健推定
   ↓ 整列インライア（残差 ±time_tolerance 以内）を抽出
   ↓ significance ベースの信頼度算出
 min_confidence 以上を実効スコア順に整列
 ```
+
+`top_songs` を指定すると、各 backend は一致した DB 行の数を song_id ごとに DB 側で数え
+（SQL は `GROUP BY song_id`、Elasticsearch は `terms` 集計）、上位 N 曲（同数は song_id 順）の
+行だけを返す。一致行は DB の曲数に比例して増える（12/3、8056 曲で 1 クエリ約 57〜65 万行）ため、
+全行を返して全曲を当てはめると曲数に比例して遅くなり、組の少ない別曲が純度項で高信頼に
+なる誤りも増える。Elasticsearch は行を point in time と search_after で最後まで読み、1 回の
+検索の size で打ち切らない。
 
 速度変化した一致では `query_time - db_time` は一定にならないため、
 傾き（= time_scale）で正規化した残差 `db_time - slope·query_time` を一定量として扱う。
