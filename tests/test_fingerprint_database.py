@@ -150,7 +150,9 @@ class TestFingerprintDatabase(unittest.TestCase):
         result = db.search_fingerprints(query_fingerprints)
         
         self.assertEqual(result, expected_result)
-        self.mock_backend.search_fingerprints.assert_called_once_with(query_fingerprints)
+        self.mock_backend.search_fingerprints.assert_called_once_with(
+            query_fingerprints, top_songs=None
+        )
     
     @patch('mimizam.src.fingerprint_database.create_database_backend')
     def test_get_song(self, mock_create_backend):

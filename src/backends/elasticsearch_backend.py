@@ -24,6 +24,7 @@ import traceback
 from ..database_base import (
     DatabaseBackend, DatabaseConfig, Song, Video, Fingerprint,
     group_query_times as _group_query_times,
+    select_top_songs as _select_top_songs,
 )
 from ..exceptions import ConnectionError, QueryError, DatabaseError
 
@@ -342,84 +343,57 @@ class ElasticsearchBackend(DatabaseBackend):
             except ElasticsearchException:
                 pass  # リフレッシュエラーは無視
 
-    def search_fingerprints(self, query_fingerprints: List[Fingerprint]) -> Dict[str, List[Tuple[float, float]]]:
-        """Elasticsearchでフィンガープリントを検索"""
-        matches = {}
+    def search_fingerprints(
+        self, query_fingerprints: List[Fingerprint],
+        top_songs: Optional[int] = None,
+    ) -> Dict[str, List[Tuple[float, float]]]:
+        """Elasticsearchでフィンガープリントを検索（top_songs 指定時は上位曲の行だけ返す）
+
+        一致行は曲数に比例して増え、数千曲で数十万行になる。1回の検索の size で
+        打ち切ると song_id 順の先頭の曲しか返らないため、行は point in time と
+        search_after で最後まで読む。top_songs 指定時は、まず行を返さずに
+        song_id の terms 集計で上位曲を選び、その曲の行だけを読む。
+        """
+        matches: Dict[str, List[Tuple[float, float]]] = {}
 
         if not query_fingerprints:
             return matches
 
         try:
             self._maybe_refresh_for_search(self.fingerprints_index)
-            
-            # ハッシュ値のリストを作成
+
             # 同一ハッシュの多重度を保持するため hash -> query_time群 で集約
             hash_to_query_times = _group_query_times(query_fingerprints)
             hash_values = list(hash_to_query_times.keys())
-            
-            # Elasticsearch専用高性能検索クエリ
-            search_body = {
-                "query": {
-                    "bool": {
-                        "filter": [
-                            {
-                                "terms": {
-                                    "hash_value": hash_values,
-                                    "boost": 1.0
-                                }
-                            }
-                        ]
-                    }
-                },
-                "_source": ["song_id", "hash_value", "time_offset"],
-                "size": 50000,  # 大量結果対応
-                "sort": [
-                    {"song_id": {"order": "asc"}},  # ソート最適化
-                    {"time_offset": {"order": "asc"}}
-                ],
-                "track_total_hits": False,  # カウント無効化で高速化
-                "timeout": "30s"  # タイムアウト設定
+
+            # terms クエリの件数上限（既定 65536）に収まるよう句を分ける
+            batch_size = 10000
+            hash_query: Dict[str, Any] = {
+                "bool": {
+                    "should": [
+                        {"terms": {"hash_value": hash_values[i:i + batch_size]}}
+                        for i in range(0, len(hash_values), batch_size)
+                    ],
+                    "minimum_should_match": 1,
+                }
             }
-            
-            # バッチサイズによる分割検索（Elasticsearchの制限対応）
-            batch_size = 10000  # terms クエリの最大サイズ制限対応
-            
-            for i in range(0, len(hash_values), batch_size):
-                batch_hash_values = hash_values[i:i + batch_size]
-                
-                # バッチ用クエリを作成
-                batch_search_body = search_body.copy()
-                batch_search_body["query"]["bool"]["filter"][0]["terms"]["hash_value"] = batch_hash_values
-                
-                try:
-                    # 検索実行
-                    result = self.client.search(
-                        index=self.fingerprints_index,
-                        body=batch_search_body,
-                        preference="_local",  # ローカルシャード優先
-                        request_cache=True,  # リクエストキャッシュ有効化
-                        allow_partial_search_results=False  # 部分結果無効化
-                    )
-                    
-                    # 結果処理：DB返り行ごとに該当する全query_timeへ展開
-                    for hit in result['hits']['hits']:
-                        source = hit['_source']
-                        hash_value = source['hash_value']
-                        song_id = source['song_id']
-                        db_time = float(source['time_offset'])
-                        
-                        query_times = hash_to_query_times.get(hash_value)
-                        if query_times:
-                            bucket = matches.setdefault(song_id, [])
-                            for query_time_offset in query_times:
-                                bucket.append((float(query_time_offset), db_time))
-                            
-                except ElasticsearchException as batch_error:
-                    self.logger.error(f"Elasticsearch batch search error (batch {i//batch_size + 1}): {batch_error}")
-                    raise DatabaseError(
-                        "Failed to search fingerprints",
-                        original_error=batch_error,
-                    ) from batch_error
+
+            filters: List[Dict[str, Any]] = [hash_query]
+            if top_songs is not None:
+                counts = self._count_matches_by_song(hash_query, top_songs)
+                songs = _select_top_songs(counts, top_songs)
+                if not songs:
+                    return matches
+                filters.append({"terms": {"song_id": songs}})
+
+            for song_id, hash_value, db_time in self._iter_fingerprint_rows(
+                {"bool": {"filter": filters}}
+            ):
+                query_times = hash_to_query_times.get(hash_value)
+                if query_times:
+                    bucket = matches.setdefault(song_id, [])
+                    for query_time_offset in query_times:
+                        bucket.append((float(query_time_offset), db_time))
 
         except ElasticsearchException as e:
             self.logger.error(f"Elasticsearch fingerprint search error: {e}")
@@ -428,7 +402,78 @@ class ElasticsearchBackend(DatabaseBackend):
             ) from e
 
         return matches
-    
+
+    def _count_matches_by_song(
+        self, hash_query: Dict[str, Any], top_songs: int
+    ) -> Dict[str, int]:
+        """一致行の数を song_id ごとに集計し、上位 top_songs 曲の数を返す"""
+        result = self.client.search(
+            index=self.fingerprints_index,
+            body={
+                "size": 0,
+                "query": {"bool": {"filter": [hash_query]}},
+                "aggs": {
+                    "songs": {
+                        "terms": {
+                            "field": "song_id",
+                            "size": top_songs,
+                            # シャードごとの上位を広めに取り、集計の取りこぼしを減らす
+                            "shard_size": max(top_songs * 4, 200),
+                        }
+                    }
+                },
+                "track_total_hits": False,
+                "timeout": "30s",
+            },
+            allow_partial_search_results=False,
+        )
+        return {
+            bucket["key"]: int(bucket["doc_count"])
+            for bucket in result["aggregations"]["songs"]["buckets"]
+        }
+
+    def _iter_fingerprint_rows(self, query: Dict[str, Any], page_size: int = 10000):
+        """一致行を point in time と search_after で全件読み、(song_id, hash, time) を返す"""
+        pit = self.client.open_point_in_time(
+            index=self.fingerprints_index, keep_alive="1m"
+        )
+        pit_id = pit["id"]
+        try:
+            search_after = None
+            while True:
+                body: Dict[str, Any] = {
+                    "query": query,
+                    "_source": False,
+                    "docvalue_fields": ["song_id", "hash_value", "time_offset"],
+                    "size": page_size,
+                    "sort": ["_shard_doc"],
+                    "pit": {"id": pit_id, "keep_alive": "1m"},
+                    "track_total_hits": False,
+                    "timeout": "30s",
+                }
+                if search_after is not None:
+                    body["search_after"] = search_after
+                result = self.client.search(
+                    body=body, allow_partial_search_results=False
+                )
+                pit_id = result.get("pit_id", pit_id)
+                hits = result["hits"]["hits"]
+                for hit in hits:
+                    fields = hit["fields"]
+                    yield (
+                        fields["song_id"][0],
+                        int(fields["hash_value"][0]),
+                        float(fields["time_offset"][0]),
+                    )
+                if len(hits) < page_size:
+                    break
+                search_after = hits[-1]["sort"]
+        finally:
+            try:
+                self.client.close_point_in_time(body={"id": pit_id})
+            except ElasticsearchException as e:
+                self.logger.warning(f"Elasticsearch close point in time error: {e}")
+
     def get_song(self, song_id: str) -> Optional[Song]:
         """Elasticsearchから楽曲情報を取得"""
         try:

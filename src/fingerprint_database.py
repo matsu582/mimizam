@@ -90,17 +90,21 @@ class FingerprintDatabase:
             self.logger.info(f"Added {len(fingerprints)} fingerprints to song {song_id}")
         return success
     
-    def search_fingerprints(self, query_fingerprints: List[Fingerprint]) -> Dict[str, List[Tuple[float, float]]]:
+    def search_fingerprints(
+        self, query_fingerprints: List[Fingerprint],
+        top_songs: Optional[int] = None,
+    ) -> Dict[str, List[Tuple[float, float]]]:
         """
         データベース内の一致するフィンガープリントを検索
-        
+
         Args:
             query_fingerprints: クエリフィンガープリントのリスト
-            
+            top_songs: 指定時は一致行の数が多い上位 top_songs 曲の行だけを返す
+
         Returns:
             song_idと(query_time_offset, db_time_offset)タプルのリストのマッピング辞書
         """
-        return self.backend.search_fingerprints(query_fingerprints)
+        return self.backend.search_fingerprints(query_fingerprints, top_songs=top_songs)
     
     def get_song(self, song_id: str) -> Optional[Song]:
         """
@@ -185,6 +189,10 @@ class FingerprintMatcher:
         self.logger = logging.getLogger(__name__)
         self.min_confidence = 0.1
         self.max_results = 10
+        # DB検索で一致行の数が多い上位何曲だけを当てはめるか（None で全曲）。
+        # 一致行は曲数に比例して増えるため、全曲を返して当てはめると大規模DBで
+        # 遅くなり、組の少ない別曲が純度項で高信頼になる誤りも増える。
+        self.candidate_songs: Optional[int] = 50
 
         # 整列許容度（秒）。傾きで速度変化を吸収した後のオフセット残差の許容幅。
         # 大きすぎると無関係曲の偶発整列が増えるため、ピーク時間分解能(約23ms)に
@@ -281,7 +289,9 @@ class FingerprintMatcher:
         オフセットが一定になるため、既存の整列ベース信頼度をそのまま再利用できる）。
         """
         # 単一検索: 尺度不変ハッシュなので候補集合はこれで完結する
-        all_matches = self.database.search_fingerprints(query_fingerprints)
+        all_matches = self.database.search_fingerprints(
+            query_fingerprints, top_songs=self.candidate_songs
+        )
 
         best_results: Dict[str, Dict[str, Any]] = {}
         for song_id, pairs in all_matches.items():

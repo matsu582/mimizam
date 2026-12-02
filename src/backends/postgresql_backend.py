@@ -4,6 +4,7 @@ from typing import List, Optional, Dict, Tuple
 from ..database_base import (
     DatabaseBackend, DatabaseConfig, Song, Video, Fingerprint,
     group_query_times as _group_query_times,
+    select_top_songs as _select_top_songs,
 )
 from ..exceptions import ConnectionError, QueryError, DatabaseError
 import json
@@ -214,40 +215,64 @@ class PostgreSQLBackend(DatabaseBackend):
                 context={'song_id': song_id, 'count': len(fingerprints)},
             ) from e
     
-    def search_fingerprints(self, query_fingerprints: List[Fingerprint]) -> Dict[str, List[Tuple[float, float]]]:
-        """PostgreSQLでフィンガープリントを検索"""
-        matches = {}
-        
+    def search_fingerprints(
+        self, query_fingerprints: List[Fingerprint],
+        top_songs: Optional[int] = None,
+    ) -> Dict[str, List[Tuple[float, float]]]:
+        """PostgreSQLでフィンガープリントを検索（top_songs 指定時は上位曲の行だけ返す）"""
+        matches: Dict[str, List[Tuple[float, float]]] = {}
+
         if not query_fingerprints:
             return matches
-        
+
         try:
             cursor = self.connection.cursor()
-            
-            # バッチクエリ方式：ANY句を使用して1回のクエリで全てのマッチを取得
+
             # 同一ハッシュの多重度を保持するため hash -> query_time群 で集約
             hash_to_query_times = _group_query_times(query_fingerprints)
             hash_values = list(hash_to_query_times.keys())
-            
+
             # PostgreSQLのパラメータ制限を考慮してバッチ分割
             batch_size = 10000  # PostgreSQLは大きなIN句に対応
+            songs: List[str] = []
+            if top_songs is not None:
+                counts: Dict[str, int] = {}
+                for i in range(0, len(hash_values), batch_size):
+                    batch_hashes = hash_values[i:i + batch_size]
+                    cursor.execute("""
+                        SELECT song_id, COUNT(*)
+                        FROM fingerprints
+                        WHERE hash_value = ANY(%s)
+                        GROUP BY song_id
+                    """, (batch_hashes,))
+                    for song_id, count in cursor.fetchall():
+                        counts[song_id] = counts.get(song_id, 0) + int(count)
+                songs = _select_top_songs(counts, top_songs)
+                if not songs:
+                    return matches
+
             for i in range(0, len(hash_values), batch_size):
                 batch_hashes = hash_values[i:i + batch_size]
-                
-                # PostgreSQLのANY構文を使用
-                cursor.execute("""
-                    SELECT song_id, time_offset, hash_value
-                    FROM fingerprints
-                    WHERE hash_value = ANY(%s)
-                """, (batch_hashes,))
-                
+                if songs:
+                    cursor.execute("""
+                        SELECT song_id, time_offset, hash_value
+                        FROM fingerprints
+                        WHERE hash_value = ANY(%s) AND song_id = ANY(%s)
+                    """, (batch_hashes, songs))
+                else:
+                    cursor.execute("""
+                        SELECT song_id, time_offset, hash_value
+                        FROM fingerprints
+                        WHERE hash_value = ANY(%s)
+                    """, (batch_hashes,))
+
                 # 結果を処理：DB返り行ごとに該当する全query_timeへ展開
                 for song_id, db_time_offset, hash_value in cursor.fetchall():
                     db_time = float(db_time_offset)
                     bucket = matches.setdefault(song_id, [])
                     for query_time in hash_to_query_times[hash_value]:
                         bucket.append((float(query_time), db_time))
-                    
+
         except PostgresError as e:
             self.logger.error(f"PostgreSQL fingerprint search error: {e}")
             raise DatabaseError(
@@ -255,7 +280,7 @@ class PostgreSQLBackend(DatabaseBackend):
             ) from e
 
         return matches
-    
+
     def get_song(self, song_id: str) -> Optional[Song]:
         """PostgreSQLから楽曲情報を取得"""
         try:
