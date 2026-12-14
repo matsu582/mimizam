@@ -313,7 +313,12 @@ class ElasticsearchBackend(DatabaseBackend):
                 }
                 if _is_selector_hash(fp.hash_value):
                     source["selector_weight"] = selector_weight
-                actions.append({"_index": self.fingerprints_index, "_source": source})
+                # 曲の行を 1 つのシャードにまとめ、集計の順位をシャードごとの近似にしない
+                actions.append({
+                    "_index": self.fingerprints_index,
+                    "_routing": song_id,
+                    "_source": source,
+                })
             
             # バルクインデックス実行
             if actions:
