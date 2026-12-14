@@ -11,6 +11,7 @@ from pathlib import Path
 from mimizam import Mimizam, create_mimizam_sqlite
 from mimizam import AudioFingerprinter, Fingerprint, Peak, SpectrogramAnalyzer, HashGenerator
 from mimizam import FingerprintDatabase, FingerprintMatcher, Song, DatabaseConfig
+from mimizam.src.database_base import SELECTOR_HASH_FLAG, is_selector_hash
 
 
 class TestSpectrogramAnalyzer(unittest.TestCase):
@@ -106,7 +107,11 @@ class TestHashGenerator(unittest.TestCase):
         for fingerprint in fingerprints:
             self.assertIsInstance(fingerprint, Fingerprint)
             self.assertIsInstance(fingerprint.hash_value, int)
-            self.assertTrue(0 <= fingerprint.hash_value <= 0xFFFFFFFF)  # 32bit符号なし整数
+            if is_selector_hash(fingerprint.hash_value):
+                # 1 段目の 4 点ハッシュ: bit62 の印＋52bit
+                self.assertTrue(SELECTOR_HASH_FLAG <= fingerprint.hash_value < SELECTOR_HASH_FLAG + (1 << 52))
+            else:
+                self.assertTrue(0 <= fingerprint.hash_value <= 0xFFFFFFFF)  # 32bit符号なし整数
             self.assertGreaterEqual(fingerprint.time_offset, 0)
     
     def test_hash_consistency(self):

@@ -99,7 +99,8 @@ class FingerprintDatabase:
 
         Args:
             query_fingerprints: クエリフィンガープリントのリスト
-            top_songs: 指定時は一致行の数が多い上位 top_songs 曲の行だけを返す
+            top_songs: 指定時は 4 点ハッシュの一致行 ÷ 曲の 4 点ハッシュの行の数 で
+                上位 top_songs 曲を選び、その曲の照合用（12/3）の行だけを返す
 
         Returns:
             song_idと(query_time_offset, db_time_offset)タプルのリストのマッピング辞書
@@ -189,7 +190,8 @@ class FingerprintMatcher:
         self.logger = logging.getLogger(__name__)
         self.min_confidence = 0.1
         self.max_results = 10
-        # DB検索で一致行の数が多い上位何曲だけを当てはめるか（None で全曲）。
+        # DB検索で選んだ上位何曲だけを当てはめるか（None で全曲）。曲は 1 段目の
+        # 4 点ハッシュの一致行 ÷ 曲の 4 点ハッシュの行の数 で選ぶ（search_fingerprints）。
         # 一致行は曲数に比例して増えるため、全曲を返して当てはめると大規模DBで
         # 遅くなり、組の少ない別曲が純度項で高信頼になる誤りも増える。
         self.candidate_songs: Optional[int] = 50

@@ -25,6 +25,9 @@ from ..database_base import (
     DatabaseBackend, DatabaseConfig, Song, Video, Fingerprint,
     group_query_times as _group_query_times,
     select_top_songs as _select_top_songs,
+    split_query_fingerprints as _split_query,
+    count_selector_hashes as _count_selector_hashes,
+    is_selector_hash as _is_selector_hash,
 )
 from ..exceptions import ConnectionError, QueryError, DatabaseError
 
@@ -187,6 +190,8 @@ class ElasticsearchBackend(DatabaseBackend):
                             "type": "double",
                             "doc_values": True
                         },
+                        # 1 段目の 4 点ハッシュの行だけが持つ 1/（曲の 4 点ハッシュの行の数）
+                        "selector_weight": {"type": "double"},
                         "created_at": {"type": "date"}
                     }
                 }
@@ -198,6 +203,11 @@ class ElasticsearchBackend(DatabaseBackend):
             )
             self._create_index_if_missing(
                 self.fingerprints_index, fingerprints_mapping,
+            )
+            # 古い index にも selector_weight の型を足す（既にあれば何も変わらない）
+            self.client.indices.put_mapping(
+                index=self.fingerprints_index,
+                body={"properties": {"selector_weight": {"type": "double"}}},
             )
             
             return True
@@ -289,18 +299,21 @@ class ElasticsearchBackend(DatabaseBackend):
             
             actions = []
             current_time = datetime.now().isoformat()
+            # 1 段目は「4 点ハッシュの一致行 ÷ 曲の 4 点ハッシュの行の数」で曲を選ぶ。
+            # 各行に 1/行の数 を持たせ、集計では重みの合計をその比として使う。
+            selector_count = _count_selector_hashes(fingerprints)
+            selector_weight = 1.0 / selector_count if selector_count else 0.0
             
             for fp in fingerprints:
-                action = {
-                    "_index": self.fingerprints_index,
-                    "_source": {
-                        "song_id": song_id,
-                        "hash_value": fp.hash_value,
-                        "time_offset": float(fp.time_offset),
-                        "created_at": current_time
-                    }
+                source = {
+                    "song_id": song_id,
+                    "hash_value": fp.hash_value,
+                    "time_offset": float(fp.time_offset),
+                    "created_at": current_time
                 }
-                actions.append(action)
+                if _is_selector_hash(fp.hash_value):
+                    source["selector_weight"] = selector_weight
+                actions.append({"_index": self.fingerprints_index, "_source": source})
             
             # バルクインデックス実行
             if actions:
@@ -363,8 +376,12 @@ class ElasticsearchBackend(DatabaseBackend):
             self._maybe_refresh_for_search(self.fingerprints_index)
 
             # 同一ハッシュの多重度を保持するため hash -> query_time群 で集約
-            hash_to_query_times = _group_query_times(query_fingerprints)
+            # 照合用（12/3）の指紋と、候補の曲を選ぶ 1 段目の 4 点ハッシュに分ける
+            match_fps, selector_hashes = _split_query(query_fingerprints)
+            hash_to_query_times = _group_query_times(match_fps)
             hash_values = list(hash_to_query_times.keys())
+            if not hash_values:
+                return matches
 
             # terms クエリの件数上限（既定 65536）に収まるよう句を分ける
             batch_size = 10000
@@ -380,8 +397,13 @@ class ElasticsearchBackend(DatabaseBackend):
 
             filters: List[Dict[str, Any]] = [hash_query]
             if top_songs is not None:
-                counts = self._count_matches_by_song(hash_query, top_songs)
-                songs = _select_top_songs(counts, top_songs)
+                songs = self._select_songs_by_selector(
+                    selector_hashes, top_songs, batch_size
+                )
+                if not songs:
+                    # 4 点ハッシュが 1 つも一致しない（作り直していない DB など）ときは 12/3 の行の数で選ぶ
+                    counts = self._count_matches_by_song(hash_query, top_songs)
+                    songs = _select_top_songs(counts, top_songs)
                 if not songs:
                     return matches
                 filters.append({"terms": {"song_id": songs}})
@@ -402,6 +424,54 @@ class ElasticsearchBackend(DatabaseBackend):
             ) from e
 
         return matches
+
+    def _select_songs_by_selector(
+        self, selector_hashes: List[int], top_songs: int, batch_size: int
+    ) -> List[str]:
+        """4 点ハッシュの一致行 ÷ 曲の 4 点ハッシュの行の数 で上位 top_songs 曲を選ぶ
+
+        行は返さず、song_id の terms 集計を selector_weight の合計の順に並べる。
+        """
+        if not selector_hashes:
+            return []
+        selector_query = {
+            "bool": {
+                "should": [
+                    {"terms": {"hash_value": selector_hashes[i:i + batch_size]}}
+                    for i in range(0, len(selector_hashes), batch_size)
+                ],
+                "minimum_should_match": 1,
+            }
+        }
+        result = self.client.search(
+            index=self.fingerprints_index,
+            body={
+                "size": 0,
+                "query": {"bool": {"filter": [selector_query]}},
+                "aggs": {
+                    "songs": {
+                        "terms": {
+                            "field": "song_id",
+                            "size": top_songs,
+                            # 比の順はシャードごとの上位の合算で近似するため、広めに取る
+                            "shard_size": max(top_songs * 10, 500),
+                            "order": [
+                                {"score": "desc"}, {"_count": "desc"}, {"_key": "asc"},
+                            ],
+                        },
+                        "aggs": {"score": {"sum": {"field": "selector_weight"}}},
+                    }
+                },
+                "track_total_hits": False,
+                "timeout": "30s",
+            },
+            allow_partial_search_results=False,
+        )
+        return [
+            bucket["key"]
+            for bucket in result["aggregations"]["songs"]["buckets"]
+            if bucket["score"]["value"] > 0
+        ]
 
     def _count_matches_by_song(
         self, hash_query: Dict[str, Any], top_songs: int

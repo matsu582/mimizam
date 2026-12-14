@@ -47,6 +47,53 @@ def select_top_songs(counts: Dict[str, int], top_songs: int) -> List[str]:
     return [song_id for song_id, _ in ranked[:top_songs]]
 
 
+# 候補の曲を選ぶ 1 段目の 4 点ハッシュの印（bit 62）。12/3 の照合用ハッシュ（32bit）と
+# 同じ表・index に入れ、検索でこの印で分ける。
+SELECTOR_HASH_FLAG = 1 << 62
+
+
+def is_selector_hash(hash_value: int) -> bool:
+    """1 段目（候補選び）の 4 点ハッシュなら True（整数でないハッシュは照合用とみなす）"""
+    try:
+        return (int(hash_value) >> 62) & 1 == 1
+    except (TypeError, ValueError):
+        return False
+
+
+def split_query_fingerprints(
+    query_fingerprints: List['Fingerprint'],
+) -> Tuple[List['Fingerprint'], List[int]]:
+    """クエリ指紋を、照合用（12/3）の指紋と、1 段目の 4 点ハッシュ（重複なし）に分ける"""
+    match_fps: List[Fingerprint] = []
+    selector: Dict[int, None] = {}
+    for fp in query_fingerprints:
+        if is_selector_hash(fp.hash_value):
+            selector[int(fp.hash_value)] = None
+        else:
+            match_fps.append(fp)
+    return match_fps, list(selector)
+
+
+def count_selector_hashes(fingerprints: List['Fingerprint']) -> int:
+    """1 段目の 4 点ハッシュの行の数（曲ごとの比で使う分母）"""
+    return sum(1 for fp in fingerprints if is_selector_hash(fp.hash_value))
+
+
+def select_top_songs_by_ratio(
+    counts: Dict[str, int], totals: Dict[str, int], top_songs: int,
+) -> List[str]:
+    """4 点ハッシュの一致行 ÷ その曲の 4 点ハッシュの行の数 で上位 top_songs 曲を選ぶ
+
+    一致行の数そのままだと、長い曲やよく出るハッシュの多い曲が偶然の一致だけで
+    上位を占め、真の曲が落ちる。比が同じなら一致行の多い曲、次に song_id 順。
+    """
+    ranked = sorted(
+        ((sid, c, totals.get(sid) or 0) for sid, c in counts.items()),
+        key=lambda x: (-(x[1] / x[2]) if x[2] > 0 else 0.0, -x[1], x[0]),
+    )
+    return [sid for sid, c, t in ranked if t > 0][:top_songs]
+
+
 @dataclass
 class Song:
     """データベース内の楽曲を表現"""
@@ -195,9 +242,14 @@ class DatabaseBackend(ABC):
 
         Args:
             query_fingerprints: クエリ指紋
-            top_songs: 指定時は、一致したDB行の数が多い上位 top_songs 曲を
-                DB側で選び、その曲の行だけを返す（同数は song_id 順）。
-                None なら一致した全行を返す。
+            top_songs: 指定時は、1 段目の 4 点ハッシュの一致行 ÷ 曲の 4 点ハッシュの
+                行の数 で上位 top_songs 曲をDB側で選び、その曲の照合用（12/3）の行だけを
+                返す（比が同じなら一致行の多い順、次に song_id 順）。4 点ハッシュが
+                1 つも一致しないときは、12/3 の一致行の数で選ぶ。
+                None なら照合用の一致した全行を返す。
+
+        Returns:
+            song_id -> (query_time, db_time) のリスト。4 点ハッシュの行は含めない。
         """
         pass
     

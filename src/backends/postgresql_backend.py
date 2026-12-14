@@ -5,6 +5,9 @@ from ..database_base import (
     DatabaseBackend, DatabaseConfig, Song, Video, Fingerprint,
     group_query_times as _group_query_times,
     select_top_songs as _select_top_songs,
+    select_top_songs_by_ratio as _select_top_songs_by_ratio,
+    split_query_fingerprints as _split_query,
+    count_selector_hashes as _count_selector_hashes,
 )
 from ..exceptions import ConnectionError, QueryError, DatabaseError
 import json
@@ -156,6 +159,12 @@ class PostgreSQLBackend(DatabaseBackend):
                 if "already exists" not in str(e):
                     self.logger.warning(f"Hash index creation error: {e}")
             
+            # 曲ごとの 4 点ハッシュの行の数（1 段目の比の分母）。古い DB には列を足す
+            cursor.execute(
+                "ALTER TABLE songs ADD COLUMN IF NOT EXISTS "
+                "selector_count INTEGER NOT NULL DEFAULT 0"
+            )
+
             # 統計情報更新 (クエリプランナー最適化)
             cursor.execute("ANALYZE fingerprints")
             cursor.execute("ANALYZE songs")
@@ -206,6 +215,10 @@ class PostgreSQLBackend(DatabaseBackend):
                 INSERT INTO fingerprints (song_id, hash_value, time_offset)
                 VALUES (%s, %s, %s)
             """, fingerprint_data)
+            cursor.execute(
+                "UPDATE songs SET selector_count = %s WHERE id = %s",
+                (_count_selector_hashes(fingerprints), song_id),
+            )
             
             return True
         except PostgresError as e:
@@ -229,13 +242,22 @@ class PostgreSQLBackend(DatabaseBackend):
             cursor = self.connection.cursor()
 
             # 同一ハッシュの多重度を保持するため hash -> query_time群 で集約
-            hash_to_query_times = _group_query_times(query_fingerprints)
+            # 照合用（12/3）の指紋と、候補の曲を選ぶ 1 段目の 4 点ハッシュに分ける
+            match_fps, selector_hashes = _split_query(query_fingerprints)
+            hash_to_query_times = _group_query_times(match_fps)
             hash_values = list(hash_to_query_times.keys())
+            if not hash_values:
+                return matches
 
             # PostgreSQLのパラメータ制限を考慮してバッチ分割
             batch_size = 10000  # PostgreSQLは大きなIN句に対応
             songs: List[str] = []
             if top_songs is not None:
+                songs = self._select_songs_by_selector(
+                    cursor, selector_hashes, top_songs, batch_size
+                )
+            if top_songs is not None and not songs:
+                # 4 点ハッシュが 1 つも一致しない（作り直していない DB など）ときは 12/3 の行の数で選ぶ
                 counts: Dict[str, int] = {}
                 for i in range(0, len(hash_values), batch_size):
                     batch_hashes = hash_values[i:i + batch_size]
@@ -280,6 +302,25 @@ class PostgreSQLBackend(DatabaseBackend):
             ) from e
 
         return matches
+
+    def _select_songs_by_selector(self, cursor, selector_hashes: List[int],
+                                  top_songs: int, batch_size: int) -> List[str]:
+        """4 点ハッシュの一致行 ÷ 曲の 4 点ハッシュの行の数 で上位 top_songs 曲を選ぶ"""
+        counts: Dict[str, int] = {}
+        totals: Dict[str, int] = {}
+        for i in range(0, len(selector_hashes), batch_size):
+            batch = selector_hashes[i:i + batch_size]
+            cursor.execute("""
+                SELECT f.song_id, COUNT(*), s.selector_count
+                FROM fingerprints f
+                JOIN songs s ON s.id = f.song_id
+                WHERE f.hash_value = ANY(%s)
+                GROUP BY f.song_id, s.selector_count
+            """, (batch,))
+            for song_id, count, total in cursor.fetchall():
+                counts[song_id] = counts.get(song_id, 0) + int(count)
+                totals[song_id] = int(total or 0)
+        return _select_top_songs_by_ratio(counts, totals, top_songs)
 
     def get_song(self, song_id: str) -> Optional[Song]:
         """PostgreSQLから楽曲情報を取得"""

@@ -5,6 +5,9 @@ from ..database_base import (
     DatabaseBackend, DatabaseConfig, Song, Video, Fingerprint,
     group_query_times as _group_query_times,
     select_top_songs as _select_top_songs,
+    select_top_songs_by_ratio as _select_top_songs_by_ratio,
+    split_query_fingerprints as _split_query,
+    count_selector_hashes as _count_selector_hashes,
 )
 from ..exceptions import ConnectionError, QueryError, DatabaseError
 import json
@@ -115,6 +118,13 @@ class SQLiteBackend(DatabaseBackend):
                 ON fingerprints (hash_value, song_id, time_offset)
             """)
             
+            # 曲ごとの 4 点ハッシュの行の数（1 段目の比の分母）。古い DB には列を足す
+            cursor.execute("PRAGMA table_info(songs)")
+            if "selector_count" not in [row[1] for row in cursor.fetchall()]:
+                cursor.execute(
+                    "ALTER TABLE songs ADD COLUMN selector_count INTEGER NOT NULL DEFAULT 0"
+                )
+
             # 統計情報更新
             cursor.execute("ANALYZE fingerprints")
             cursor.execute("ANALYZE songs")
@@ -131,8 +141,14 @@ class SQLiteBackend(DatabaseBackend):
             cursor = self.connection.cursor()
             meta_json = json.dumps(song.meta, ensure_ascii=False) if song.meta else None
             cursor.execute("""
-                INSERT OR REPLACE INTO songs (id, title, artist, file_path, meta, duration)
+                INSERT INTO songs (id, title, artist, file_path, meta, duration)
                 VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                title = excluded.title,
+                artist = excluded.artist,
+                file_path = excluded.file_path,
+                meta = excluded.meta,
+                duration = excluded.duration
             """, (song.id, song.title, song.artist, song.file_path, meta_json, song.duration))
             self.connection.commit()
             return True
@@ -161,6 +177,10 @@ class SQLiteBackend(DatabaseBackend):
                 INSERT INTO fingerprints (song_id, hash_value, time_offset)
                 VALUES (?, ?, ?)
             """, fingerprint_data)
+            cursor.execute(
+                "UPDATE songs SET selector_count = ? WHERE id = ?",
+                (_count_selector_hashes(fingerprints), song_id),
+            )
             
             self.connection.commit()
             return True
@@ -186,13 +206,22 @@ class SQLiteBackend(DatabaseBackend):
 
             # 同一ハッシュが複数のquery_timeに現れる多重度を保持するため、
             # hash -> query_time群 として集約する（dict化で最後の1件に潰さない）
-            hash_to_query_times = _group_query_times(query_fingerprints)
+            # 照合用（12/3）の指紋と、候補の曲を選ぶ 1 段目の 4 点ハッシュに分ける
+            match_fps, selector_hashes = _split_query(query_fingerprints)
+            hash_to_query_times = _group_query_times(match_fps)
             hash_values = list(hash_to_query_times.keys())
+            if not hash_values:
+                return matches
 
             # SQLiteの変数制限（999個）を考慮してバッチ分割
             max_vars = 999
             songs: List[str] = []
             if top_songs is not None:
+                songs = self._select_songs_by_selector(
+                    cursor, selector_hashes, top_songs, max_vars
+                )
+            if top_songs is not None and not songs:
+                # 4 点ハッシュが 1 つも一致しない（作り直していない DB など）ときは 12/3 の行の数で選ぶ
                 counts: Dict[str, int] = {}
                 for i in range(0, len(hash_values), max_vars):
                     batch_hashes = hash_values[i:i + max_vars]
@@ -242,6 +271,25 @@ class SQLiteBackend(DatabaseBackend):
             ) from e
 
         return matches
+
+    def _select_songs_by_selector(self, cursor, selector_hashes: List[int],
+                                  top_songs: int, batch_size: int) -> List[str]:
+        """4 点ハッシュの一致行 ÷ 曲の 4 点ハッシュの行の数 で上位 top_songs 曲を選ぶ"""
+        counts: Dict[str, int] = {}
+        totals: Dict[str, int] = {}
+        for i in range(0, len(selector_hashes), batch_size):
+            batch = selector_hashes[i:i + batch_size]
+            cursor.execute(f"""
+                SELECT f.song_id, COUNT(*), s.selector_count
+                FROM fingerprints f
+                JOIN songs s ON s.id = f.song_id
+                WHERE f.hash_value IN ({','.join('?' * len(batch))})
+                GROUP BY f.song_id, s.selector_count
+            """, batch)
+            for song_id, count, total in cursor.fetchall():
+                counts[song_id] = counts.get(song_id, 0) + int(count)
+                totals[song_id] = int(total or 0)
+        return _select_top_songs_by_ratio(counts, totals, top_songs)
 
     def get_song(self, song_id: str) -> Optional[Song]:
         """SQLiteから楽曲情報を取得"""
