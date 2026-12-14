@@ -4,6 +4,10 @@ from typing import List, Optional, Dict, Tuple
 from ..database_base import (
     DatabaseBackend, DatabaseConfig, Song, Video, Fingerprint,
     group_query_times as _group_query_times,
+    select_top_songs as _select_top_songs,
+    select_top_songs_by_ratio as _select_top_songs_by_ratio,
+    split_query_fingerprints as _split_query,
+    count_selector_hashes as _count_selector_hashes,
 )
 from ..exceptions import ConnectionError, QueryError, DatabaseError
 import json
@@ -22,6 +26,7 @@ class MySQLBackend(DatabaseBackend):
     def __init__(self, config: DatabaseConfig):
         super().__init__(config)
         self.connection = None
+        self._fingerprint_index_hint: Optional[str] = None
     
     def connect(self) -> bool:
         """MySQLデータベースに接続"""
@@ -65,7 +70,14 @@ class MySQLBackend(DatabaseBackend):
             except MySQLError as optimize_error:
                 # 最適化設定でエラーが発生した場合は警告のみ出力
                 self.logger.warning(f"MySQL optimization setting error: {optimize_error}")
-            
+
+            # 曲ごとの一致数の集計（GROUP BY song_id）は、既定の TempTable だと
+            # 数十万行で数秒かかる。MEMORY にすると数分の一になる（MySQL 8.0 のみの変数）。
+            try:
+                cursor.execute("SET SESSION internal_tmp_mem_storage_engine = MEMORY")
+            except MySQLError as tmp_engine_error:
+                self.logger.debug(f"internal_tmp_mem_storage_engine not set: {tmp_engine_error}")
+
             cursor.close()
             
             self.logger.info(f"Connected to MySQL database: {self.config.host}:{self.config.port}")
@@ -82,6 +94,7 @@ class MySQLBackend(DatabaseBackend):
     
     def create_tables(self) -> bool:
         """MySQLテーブルを作成"""
+        self._fingerprint_index_hint = None
         try:
             cursor = self.connection.cursor()
             
@@ -133,6 +146,17 @@ class MySQLBackend(DatabaseBackend):
                 if "Duplicate key name" not in str(e):
                     self.logger.warning(f"Hash index creation error: {e}")
             
+            # 曲ごとの 4 点ハッシュの行の数（1 段目の比の分母）。古い DB には列を足す
+            cursor.execute(
+                "SELECT COUNT(*) FROM information_schema.COLUMNS "
+                "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'songs' "
+                "AND COLUMN_NAME = 'selector_count'"
+            )
+            if cursor.fetchone()[0] == 0:
+                cursor.execute(
+                    "ALTER TABLE songs ADD COLUMN selector_count INT NOT NULL DEFAULT 0"
+                )
+
             # 統計情報更新（クエリオプティマイザー最適化）
             cursor.execute("ANALYZE TABLE fingerprints")
             cursor.execute("ANALYZE TABLE songs")
@@ -183,6 +207,10 @@ class MySQLBackend(DatabaseBackend):
                 INSERT INTO fingerprints (song_id, hash_value, time_offset)
                 VALUES (%s, %s, %s)
             """, fingerprint_data)
+            cursor.execute(
+                "UPDATE songs SET selector_count = %s WHERE id = %s",
+                (_count_selector_hashes(fingerprints), song_id),
+            )
             
             return True
         except MySQLError as e:
@@ -192,40 +220,72 @@ class MySQLBackend(DatabaseBackend):
                 context={'song_id': song_id, 'count': len(fingerprints)},
             ) from e
     
-    def search_fingerprints(self, query_fingerprints: List[Fingerprint]) -> Dict[str, List[Tuple[float, float]]]:
-        """MySQLでフィンガープリントを検索"""
-        matches = {}
-        
+    def search_fingerprints(
+        self, query_fingerprints: List[Fingerprint],
+        top_songs: Optional[int] = None,
+    ) -> Dict[str, List[Tuple[float, float]]]:
+        """MySQLでフィンガープリントを検索（top_songs 指定時は上位曲の行だけ返す）"""
+        matches: Dict[str, List[Tuple[float, float]]] = {}
+
         if not query_fingerprints:
             return matches
-        
+
         try:
             cursor = self.connection.cursor(buffered=True)
-            
-            # バッチクエリ方式：IN句を使用して1回のクエリで全てのマッチを取得
+
             # 同一ハッシュの多重度を保持するため hash -> query_time群 で集約
-            hash_to_query_times = _group_query_times(query_fingerprints)
+            # 照合用（12/3）の指紋と、候補の曲を選ぶ 1 段目の 4 点ハッシュに分ける
+            match_fps, selector_hashes = _split_query(query_fingerprints)
+            hash_to_query_times = _group_query_times(match_fps)
             hash_values = list(hash_to_query_times.keys())
-            
+            if not hash_values:
+                return matches
+
             # MySQLのプレースホルダー制限（65,535個）を考慮してバッチ分割
             batch_size = 10000  # 安全マージン
+            index_hint = self._covering_index_hint(cursor)
+            songs: List[str] = []
+            if top_songs is not None:
+                songs = self._select_songs_by_selector(
+                    cursor, selector_hashes, top_songs, batch_size, index_hint
+                )
+            if top_songs is not None and not songs:
+                # 4 点ハッシュが 1 つも一致しない（作り直していない DB など）ときは 12/3 の行の数で選ぶ
+                counts: Dict[str, int] = {}
+                for i in range(0, len(hash_values), batch_size):
+                    batch_hashes = hash_values[i:i + batch_size]
+                    placeholders = ','.join(['%s'] * len(batch_hashes))
+                    cursor.execute(f"""
+                        SELECT song_id, COUNT(*)
+                        FROM fingerprints {index_hint}
+                        WHERE hash_value IN ({placeholders})
+                        GROUP BY song_id
+                    """, batch_hashes)
+                    for song_id, count in cursor.fetchall():
+                        counts[song_id] = counts.get(song_id, 0) + int(count)
+                songs = _select_top_songs(counts, top_songs)
+                if not songs:
+                    return matches
+
             for i in range(0, len(hash_values), batch_size):
                 batch_hashes = hash_values[i:i + batch_size]
                 placeholders = ','.join(['%s'] * len(batch_hashes))
-                
+                song_clause = (
+                    f" AND song_id IN ({','.join(['%s'] * len(songs))})" if songs else ""
+                )
                 cursor.execute(f"""
                     SELECT song_id, time_offset, hash_value
-                    FROM fingerprints
-                    WHERE hash_value IN ({placeholders})
-                """, batch_hashes)
-                
+                    FROM fingerprints {index_hint}
+                    WHERE hash_value IN ({placeholders}){song_clause}
+                """, batch_hashes + songs)
+
                 # 結果を処理：DB返り行ごとに該当する全query_timeへ展開
                 for song_id, db_time_offset, hash_value in cursor.fetchall():
                     db_time = float(db_time_offset)
                     bucket = matches.setdefault(song_id, [])
                     for query_time in hash_to_query_times[hash_value]:
                         bucket.append((float(query_time), db_time))
-                    
+
         except MySQLError as e:
             self.logger.error(f"MySQL fingerprint search error: {e}")
             raise DatabaseError(
@@ -233,6 +293,41 @@ class MySQLBackend(DatabaseBackend):
             ) from e
 
         return matches
+
+    def _select_songs_by_selector(self, cursor, selector_hashes: List[int],
+                                  top_songs: int, batch_size: int,
+                                  index_hint: str = '') -> List[str]:
+        """4 点ハッシュの一致行 ÷ 曲の 4 点ハッシュの行の数 で上位 top_songs 曲を選ぶ"""
+        counts: Dict[str, int] = {}
+        totals: Dict[str, int] = {}
+        for i in range(0, len(selector_hashes), batch_size):
+            batch = selector_hashes[i:i + batch_size]
+            cursor.execute(f"""
+                SELECT f.song_id, COUNT(*), s.selector_count
+                FROM fingerprints f {index_hint}
+                JOIN songs s ON s.id = f.song_id
+                WHERE f.hash_value IN ({','.join(['%s'] * len(batch))})
+                GROUP BY f.song_id, s.selector_count
+            """, batch)
+            for song_id, count, total in cursor.fetchall():
+                counts[song_id] = counts.get(song_id, 0) + int(count)
+                totals[song_id] = int(total or 0)
+        return _select_top_songs_by_ratio(counts, totals, top_songs)
+
+    def _covering_index_hint(self, cursor) -> str:
+        """(hash_value, song_id, time_offset) の索引があれば、検索でそれを使わせる
+
+        オプティマイザは hash_value だけの索引を選びがちで、そうすると一致行ごとに
+        表本体を読むため、数十万行の集計が数倍遅くなる。
+        """
+        if self._fingerprint_index_hint is None:
+            cursor.execute(
+                "SHOW INDEX FROM fingerprints WHERE Key_name = 'idx_fingerprints_hash_song_time'"
+            )
+            self._fingerprint_index_hint = (
+                "FORCE INDEX (idx_fingerprints_hash_song_time)" if cursor.fetchall() else ""
+            )
+        return self._fingerprint_index_hint
 
     def get_song(self, song_id: str) -> Optional[Song]:
         """MySQLから楽曲情報を取得"""

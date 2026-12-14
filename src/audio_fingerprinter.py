@@ -18,7 +18,8 @@ import logging
 import math
 import time
 from .performance_monitor import PerformanceMonitor
-from .database_base import Fingerprint
+from .database_base import Fingerprint, SELECTOR_HASH_FLAG
+from itertools import combinations
 from .exceptions import AudioProcessingError, FingerprintGenerationError
 
 # Numba JIT最適化（オプション）
@@ -399,10 +400,18 @@ class HashGenerator:
     _FR_MAX_OCT = 4.0        # 周波数比のクランプ範囲（±4オクターブ）
     _FR_CENTER = 0x800       # 12bit中央（符号付き比の0点）
 
+    # 候補の曲を選ぶ 1 段目の 4 点ハッシュ（アンカー＋直後の数ピークから選んだ 3 点）:
+    #   [印 bit62][時間比1:8bit][時間比2:8bit][周波数比1:12bit][周波数比2:12bit][周波数比3:12bit]
+    # 12/3 より一致が桁違いに少なく、曲ごとの一致の数を数える段に向く。照合には使わない。
+    _SEL_RT1_SHIFT = 44
+    _SEL_RT2_SHIFT = 36
+    _SEL_FR1_SHIFT = 24
+
     def __init__(self, 
                  target_zone_size: int = 3,
                  max_peaks_per_second: int = 12,  # 1秒あたりの最大ピーク数（密度制御）
-                 density_time_window: float = 0.1):  # 定数マップの時間窓（秒）
+                 density_time_window: float = 0.1,  # 定数マップの時間窓（秒）
+                 selector_target_zone_size: int = 5):
         """
         ハッシュジェネレータを初期化
         
@@ -410,10 +419,13 @@ class HashGenerator:
             target_zone_size: 各アンカーに対して考慮するターゲットピーク数
             max_peaks_per_second: 1秒あたりの最大ピーク数（密度制御）
             density_time_window: 定数マップ密度制御の時間窓幅（秒）
+            selector_target_zone_size: 1 段目の 4 点ハッシュで、アンカー直後から
+                3 点を選ぶ候補のピーク数（3 未満で作らない）
         """
         self.target_zone_size = target_zone_size
         self.max_peaks_per_second = max_peaks_per_second
         self.density_time_window = density_time_window
+        self.selector_target_zone_size = selector_target_zone_size
     
     def generate_hashes(self, peaks: List[Peak], debug: bool = False) -> List[Fingerprint]:
         """
@@ -459,8 +471,10 @@ class HashGenerator:
         pairs_checked = 0
         valid_time_deltas = []
         
+        zone = max(self.target_zone_size, self.selector_target_zone_size)
         for i, anchor_peak in enumerate(sorted_peaks):
-            target_peaks = self._find_target_peaks(anchor_peak, sorted_peaks[i+1:])
+            zone_peaks = self._find_target_peaks(anchor_peak, sorted_peaks[i+1:], zone)
+            target_peaks = zone_peaks[:self.target_zone_size]
             
             if len(target_peaks) > 0:
                 anchor_count += 1
@@ -475,6 +489,10 @@ class HashGenerator:
                 anchor_peak, target_peaks, seen_hashes, valid_time_deltas
             )
             fingerprints.extend(new_fingerprints)
+            if self.selector_target_zone_size >= 3:
+                fingerprints.extend(self._create_selector_fingerprints(
+                    anchor_peak, zone_peaks[:self.selector_target_zone_size], seen_hashes
+                ))
             pairs_checked += len(target_peaks)
         
         if debug:
@@ -533,13 +551,15 @@ class HashGenerator:
             logger.info(f"Valid time delta range: {min(valid_time_deltas):.3f} - {max(valid_time_deltas):.3f}s")
         logger.info(f"Removed {pairs_checked - fingerprint_count} duplicate hashes")
     
-    def _find_target_peaks(self, anchor: Peak, candidate_peaks: List[Peak]) -> List[Peak]:
+    def _find_target_peaks(self, anchor: Peak, candidate_peaks: List[Peak],
+                           count: Optional[int] = None) -> List[Peak]:
         """
         指定されたアンカーピークのターゲットゾーン内でターゲットピークを検索
         
         Args:
             anchor: アンカーピーク
             candidate_peaks: 候補ターゲットピークのリスト
+            count: 採る件数（省略時 target_zone_size）
             
         Returns:
             有効なターゲットピークのリスト
@@ -553,6 +573,8 @@ class HashGenerator:
         （時刻が伸縮されただけ）になるため、時間比が保存される。
         """
         target_peaks = []
+        if count is None:
+            count = self.target_zone_size
 
         for peak in candidate_peaks:
             time_delta = peak.time - anchor.time
@@ -560,7 +582,7 @@ class HashGenerator:
             if time_delta <= 1e-6:
                 continue
             target_peaks.append(peak)
-            if len(target_peaks) >= self.target_zone_size:
+            if len(target_peaks) >= count:
                 break
 
         return target_peaks
@@ -594,6 +616,43 @@ class HashGenerator:
             if b not in bins:
                 bins.append(b)
         return bins
+
+    @classmethod
+    def _freq_ratio_bin(cls, f_target: float, f_anchor: float) -> int:
+        """周波数比 log2(f_target/f_anchor) を最も近い 1 ビンへ量子化する（4 点ハッシュ用）"""
+        if f_target <= 0 or f_anchor <= 0:
+            return 0
+        ratio = math.log2(f_target / f_anchor)
+        ratio = min(max(ratio, -cls._FR_MAX_OCT), cls._FR_MAX_OCT)
+        b = int(round(ratio / cls._FR_STEP_OCT + cls._FR_CENTER))
+        return min(max(b, 0), cls._FR_MASK)
+
+    def _create_selector_fingerprints(self, anchor: Peak, zone_peaks: List[Peak],
+                                      seen_hashes: set) -> List[Fingerprint]:
+        """アンカー＋直後のピークから選んだ 3 点で、1 段目の 4 点ハッシュを作る
+
+        時間比 (t1-tA)/(t3-tA), (t2-tA)/(t3-tA) と 3 つの周波数比を量子化する。
+        12/3 と同じく速度・ピッチに不変。周波数比は 1 ビンだけにし、行を増やさない。
+        """
+        fingerprints = []
+        ta = float(anchor.time)
+        fa = float(anchor.frequency)
+        for trio in combinations(zone_peaks, 3):
+            dts = [float(p.time) - ta for p in trio]
+            if not (0 < dts[0] < dts[1] < dts[2]):
+                continue
+            h = (
+                SELECTOR_HASH_FLAG
+                | (self._quantize_time_ratio(dts[0] / dts[2]) << self._SEL_RT1_SHIFT)
+                | (self._quantize_time_ratio(dts[1] / dts[2]) << self._SEL_RT2_SHIFT)
+                | (self._freq_ratio_bin(float(trio[0].frequency), fa) << self._SEL_FR1_SHIFT)
+                | (self._freq_ratio_bin(float(trio[1].frequency), fa) << self._FR1_SHIFT)
+                | self._freq_ratio_bin(float(trio[2].frequency), fa)
+            )
+            if h not in seen_hashes:
+                seen_hashes.add(h)
+                fingerprints.append(Fingerprint(hash_value=h, time_offset=anchor.time))
+        return fingerprints
 
     def _create_triplet_hashes(self, anchor: Peak, t1: Peak, t2: Peak) -> List[int]:
         """アンカー＋2ターゲットの三つ組から尺度不変ハッシュ群を作成する
