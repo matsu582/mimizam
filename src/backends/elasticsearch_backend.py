@@ -204,11 +204,17 @@ class ElasticsearchBackend(DatabaseBackend):
             self._create_index_if_missing(
                 self.fingerprints_index, fingerprints_mapping,
             )
-            # 古い index にも selector_weight の型を足す（既にあれば何も変わらない）
-            self.client.indices.put_mapping(
-                index=self.fingerprints_index,
-                body={"properties": {"selector_weight": {"type": "double"}}},
+            # 古い index にだけ selector_weight の型を足す（既にあれば更新しないので、管理権限のないアカウントでも動く）
+            mapping = self.client.indices.get_mapping(index=self.fingerprints_index)
+            has_weight = any(
+                "selector_weight" in (m.get("mappings", {}).get("properties") or {})
+                for m in mapping.values()
             )
+            if not has_weight:
+                self.client.indices.put_mapping(
+                    index=self.fingerprints_index,
+                    body={"properties": {"selector_weight": {"type": "double"}}},
+                )
             
             return True
         except ElasticsearchException as e:
